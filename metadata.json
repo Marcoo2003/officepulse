@@ -1,0 +1,5 @@
+{
+  "name": "OfficePulse",
+  "description": "Un'applicazione intuitiva per coordinare le presenze in ufficio con i colleghi. Visualizza chi sarà presente, pianifica la tua settimana e ricevi insight intelligenti sulle dinamiche del team.",
+  "requestFramePermissions": []
+}
