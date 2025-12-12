@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   Calendar as CalendarIcon, 
   MapPin, 
@@ -13,13 +13,21 @@ import {
   LogOut,
   Sunrise,
   Sunset,
-  Clock
+  Clock,
+  Loader2
 } from 'lucide-react';
 
 import { getWeekDates, formatDateFull } from './utils';
 import { AttendanceState, DayInfo, AttendanceType, AttendanceInfo } from './types';
 import LoginPage from './components/LoginPage';
 import { employees } from './employees';
+import { 
+  getAttendanceByDateRange, 
+  setAttendance as setSupabaseAttendance, 
+  removeAttendance as removeSupabaseAttendance,
+  subscribeToAttendance,
+  AttendanceRecord
+} from './services/supabase';
 
 interface LoggedInUser {
   name: string;
@@ -48,7 +56,8 @@ const generateEmployeesList = (): Employee[] => {
       name: emp.name,
       email: email,
       role: emp.role || 'Dipendente',
-      avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(emp.name)}&backgroundColor=3b82f6,8b5cf6,10b981,f59e0b,ef4444&backgroundType=solid`
+      avatar: `https://robohash.org/${encodeURIComponent(emp.name)}.png?set=set2` ||
+                `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(emp.name)}&backgroundColor=3b82f6,8b5cf6,10b981,f59e0b,ef4444&backgroundType=solid`
     };
   });
 };
@@ -68,6 +77,7 @@ const App: React.FC = () => {
   const [selectedDateIso, setSelectedDateIso] = useState<string>(new Date().toISOString().split('T')[0]);
   const [insight, setInsight] = useState<string | null>(null);
   const [isGeneratingInsight, setIsGeneratingInsight] = useState(false);
+  const [isLoadingAttendance, setIsLoadingAttendance] = useState(false);
 
   // --- Derived State ---
   const weekDays = useMemo(() => getWeekDates(currentWeekStart), [currentWeekStart]);
@@ -80,22 +90,59 @@ const App: React.FC = () => {
     ) || null;
   }, [loggedInUser]);
 
-  // --- Effects ---
-  
-  // Initialize attendance data
-  useEffect(() => {
-    const saved = localStorage.getItem('officePulse_attendance_v3');
-    if (saved) {
-      setAttendance(JSON.parse(saved));
-    }
+  // Converti i record di Supabase in AttendanceState locale
+  const convertToAttendanceState = useCallback((records: AttendanceRecord[]): AttendanceState => {
+    const state: AttendanceState = {};
+    records.forEach(record => {
+      if (!state[record.date]) {
+        state[record.date] = [];
+      }
+      state[record.date].push({
+        odId: record.employee_id,
+        type: record.type
+      });
+    });
+    return state;
   }, []);
 
-  // Save changes
-  useEffect(() => {
-    if (Object.keys(attendance).length > 0) {
-      localStorage.setItem('officePulse_attendance_v3', JSON.stringify(attendance));
+  // Carica le presenze da Supabase per la settimana corrente
+  const loadAttendance = useCallback(async () => {
+    if (weekDays.length === 0) return;
+    
+    setIsLoadingAttendance(true);
+    const startDate = weekDays[0].isoDate;
+    const endDate = weekDays[weekDays.length - 1].isoDate;
+    
+    try {
+      const records = await getAttendanceByDateRange(startDate, endDate);
+      const newState = convertToAttendanceState(records);
+      setAttendance(prev => ({ ...prev, ...newState }));
+    } catch (error) {
+      console.error('Error loading attendance:', error);
+    } finally {
+      setIsLoadingAttendance(false);
     }
-  }, [attendance]);
+  }, [weekDays, convertToAttendanceState]);
+
+  // --- Effects ---
+  
+  // Carica presenze quando cambia la settimana
+  useEffect(() => {
+    loadAttendance();
+  }, [loadAttendance]);
+
+  // Sottoscrizione realtime alle modifiche
+  useEffect(() => {
+    const channel = subscribeToAttendance((payload) => {
+      console.log('Realtime update:', payload);
+      // Ricarica le presenze quando ci sono modifiche
+      loadAttendance();
+    });
+
+    return () => {
+      channel.unsubscribe();
+    };
+  }, [loadAttendance]);
 
   // --- Auth Handlers ---
   const handleLogin = (user: LoggedInUser) => {
@@ -109,20 +156,19 @@ const App: React.FC = () => {
   };
 
   // --- Handlers ---
-  const setAttendanceType = (dateIso: string, type: AttendanceType) => {
+  const setAttendanceType = async (dateIso: string, type: AttendanceType) => {
     if (!currentEmployee) return;
     
+    // Aggiornamento ottimistico locale
     setAttendance(prev => {
       const currentAttendees = prev[dateIso] || [];
       const existingIndex = currentAttendees.findIndex(a => a.odId === currentEmployee.id);
       
       let newAttendees;
       if (existingIndex >= 0) {
-        // Aggiorna il tipo di presenza
         newAttendees = [...currentAttendees];
         newAttendees[existingIndex] = { odId: currentEmployee.id, type };
       } else {
-        // Aggiungi nuova presenza
         newAttendees = [...currentAttendees, { odId: currentEmployee.id, type }];
       }
       
@@ -131,11 +177,26 @@ const App: React.FC = () => {
         [dateIso]: newAttendees
       };
     });
+
+    // Salva su Supabase
+    try {
+      await setSupabaseAttendance(
+        currentEmployee.id,
+        currentEmployee.name,
+        dateIso,
+        type
+      );
+    } catch (error) {
+      console.error('Error saving attendance to Supabase:', error);
+      // In caso di errore, ricarica i dati dal server
+      loadAttendance();
+    }
   };
 
-  const removeAttendance = (dateIso: string) => {
+  const handleRemoveAttendance = async (dateIso: string) => {
     if (!currentEmployee) return;
     
+    // Aggiornamento ottimistico locale
     setAttendance(prev => {
       const currentAttendees = prev[dateIso] || [];
       const newAttendees = currentAttendees.filter(a => a.odId !== currentEmployee.id);
@@ -145,6 +206,15 @@ const App: React.FC = () => {
         [dateIso]: newAttendees
       };
     });
+
+    // Rimuovi da Supabase
+    try {
+      await removeSupabaseAttendance(currentEmployee.id, dateIso);
+    } catch (error) {
+      console.error('Error removing attendance from Supabase:', error);
+      // In caso di errore, ricarica i dati dal server
+      loadAttendance();
+    }
   };
 
   const handleWeekChange = (offset: number) => {
@@ -357,7 +427,7 @@ const App: React.FC = () => {
                           </button>
                         ))}
                         <button
-                          onClick={() => removeAttendance(selectedDateIso)}
+                          onClick={() => handleRemoveAttendance(selectedDateIso)}
                           className="px-3 py-2 rounded-lg text-sm font-medium bg-red-50 text-red-600 hover:bg-red-100 transition-all flex items-center gap-1.5"
                         >
                           <XCircle size={14} />
